@@ -1,0 +1,391 @@
+/* =====================================================================
+ *  选题 2  打地鼠反应训练游戏机
+ *  平台 : mbed LPC1768 + Mbed OS 6（裸机单线程轮询，不用中断，逻辑好调试）
+ *  外设 : 6 只地鼠 LED / 4×4 矩阵键盘 / 3 位共阴极数码管 / 无源蜂鸣器模块
+ *
+ *  功能 : 随机点亮一只地鼠；按对 +10 分，按错 -5 分（最低 0 分）
+ *         3 位数码管实时显示得分、同时显示剩余时间；限时 60 s
+ *         最后 10 s 数码管每秒闪动一次
+ *         三档难度：目标点亮间隔 1200 / 800 / 500 ms，待机时按难度键切换
+ *         蜂鸣器用不同音高区分击中（高音）与误按（低音）
+ *
+ *  ===== 引脚表（按实际接线，p5~p30 全部占用）=====
+ *      数码管段选 a b c d e f g dp   ->  p5 p6 p7 p8 p9 p10 p11 p12
+ *      数码管位选 位1(最左)/位2/位3  ->  p13 p14 p15      （直驱，低电平选通）
+ *      键盘列 1 2 3 4（输出扫描）    ->  p19 p18 p17 p16
+ *      键盘行 1 2 3 4（输入上拉）    ->  p20 p23 p24 p25
+ *      蜂鸣器模块 I/O                ->  p21 (PWM)   VCC->3.3V/5V  GND->GND
+ *      地鼠 LED1~6                   ->  p22 p26 p27 p28 p29 p30
+ *
+ *  ===== 注意 =====
+ *   1) 蜂鸣器模块是“无源 + 低电平触发 + S8550 驱动”：
+ *      发声时给 PWM（占空比 50%），静音时必须输出【恒定高电平】。
+ *      千万别用 write(0.0f) 当静音——那是恒低，三极管一直导通，
+ *      直流加在线圈上不响但一直耗电发热。
+ *   2) 键盘是“列输出、行输入”的接法，扫描时一列拉低、其余列置高阻。
+ *      高阻不能省，否则同时按两键会把两个列引脚短接。
+ *   3) p13/p14 就是 USBTX/USBRX，被位选占用后串口 printf 不可用（不影响功能）。
+ *   4) p18/p20/p21/p23 与板载 LED 复用，会跟着亮，不影响功能。
+ * ===================================================================== */
+#include "mbed.h"
+#include <cstdlib>
+
+using namespace std::chrono_literals;
+
+/* ======================= 可调参数 ======================= */
+#define NUM_MOLE        6            /* 地鼠数量 */
+#define GAME_TIME_MS    60000u       /* 限时 60 秒 */
+#define HIT_SCORE       10
+#define MISS_SCORE      (-5)
+#define DEBOUNCE_MS     15           /* 按键消抖时间 */
+#define TICK_MS         2            /* 主循环周期，也是数码管扫描间隔 */
+
+/* 数码管位选极性：1 = 直驱（共阴极，低电平选通）；0 = 每位串 NPN，高电平选通 */
+#define DIG_ACTIVE_LOW  1
+
+/* 蜂鸣器模块低电平触发：静音电平 = 高 */
+#define BUZZER_OFF      1.0f
+
+static const uint16_t LEVEL_MS[3] = { 1200, 800, 500 };   /* 三档难度 */
+
+#if DIG_ACTIVE_LOW
+  #define DIG_ON   0
+  #define DIG_OFF  1
+#else
+  #define DIG_ON   1
+  #define DIG_OFF  0
+#endif
+
+/* ======================= 键盘功能映射 =======================
+ * 下标 = 行优先编号：0~3=行1，4~7=行2，8~11=行3，12~15=行4
+ * 数值 = -1 不用 / 0~5 地鼠编号 / 100 开始·重开 / 101 切换难度
+ * 键盘丝印若不是 1~16 顺序排列（比如电话布局 1 2 3 A / 4 5 6 B ...），
+ * 只改这张表就行，其它代码不用动。
+ * ========================================================= */
+#define KF_START   100
+#define KF_LEVEL   101
+
+static const int8_t KEY_FUNC[16] = {
+    /* 行1 */  0,   1,   2,   3,
+    /* 行2 */  4,   5,  -1,  -1,
+    /* 行3 */ KF_START, KF_LEVEL, -1, -1,
+    /* 行4 */ -1,  -1,  -1,  -1
+};
+
+/* ======================= 引脚定义 ======================= */
+DigitalOut seg_a(p5), seg_b(p6), seg_c(p7), seg_d(p8),
+           seg_e(p9), seg_f(p10), seg_g(p11), seg_dp(p12);   /* 段选 a~g + dp */
+DigitalOut dig[3] = { p13, p14, p15 };           /* 位1(最左) / 位2 / 位3(最右) */
+
+DigitalOut mole[NUM_MOLE] = { p22, p26, p27, p28, p29, p30 };  /* 地鼠 LED */
+
+PwmOut     buzzer(p21);                          /* 无源蜂鸣器模块（低电平触发） */
+
+/* 列要能在“输出低”和“高阻”之间切换，所以用 DigitalInOut */
+DigitalInOut kcol_io[4] = { p19, p18, p17, p16 };  /* 列 1 2 3 4：输出扫描 */
+DigitalIn    krow[4]    = { p20, p23, p24, p25 };  /* 行 1 2 3 4：输入上拉 */
+
+Timer      tick;                                 /* 软件计时基准 */
+
+/* ======================= 共阴极七段码表 =======================
+ * 位序：bit0=a bit1=b bit2=c bit3=d bit4=e bit5=f bit6=g bit7=dp
+ * 共阴极：段脚输出高电平，该段点亮
+ * ============================================================ */
+#define SEG_DP  0x80
+
+static const uint8_t SEG_DIGIT[10] = {
+    0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
+static const uint8_t SEG_MINUS = 0x40;   /* 只亮 g，当作“-”，显示时间时做标识 */
+static const uint8_t SEG_L     = 0x38;   /* d/e/f，当作字母“L”，显示难度等级 */
+
+/* 显示缓冲区：dispBuf[0]=最左位(位1)  dispBuf[1]=中位  dispBuf[2]=最右位(位3) */
+static uint8_t  dispBuf[3] = { 0, 0, 0 };
+static int      digIdx     = 0;
+static bool     blinkOn    = true;       /* 最后 10 秒整屏闪烁用 */
+
+/* ======================= 蜂鸣器音效 ======================= */
+struct Note { uint16_t freq; uint16_t dur; };      /* freq = 0 表示休止符 */
+
+static const Note N_HIT  = { 1200,  60 };          /* 击中：高音短促 */
+static const Note N_MISS = {  300, 120 };          /* 误按：低音较长 */
+static const Note N_TICK = { 1500,  40 };          /* 难度切换提示 */
+static const Note MEL_START[] = { {880, 90}, {0, 50}, {1175, 150} };
+static const Note MEL_END[]   = { {1046,150}, {0,60}, {880,150}, {0,60}, {698,320} };
+
+static const Note *melody    = NULL;
+static int         melodyLen = 0;
+static int         melodyIdx = 0;
+static uint32_t    noteAt    = 0;
+static bool        melodyOn  = false;
+
+/* ======================= 游戏状态 ======================= */
+enum State { IDLE, PLAY, OVER };                   /* 待机 / 游戏中 / 结束 */
+
+static State    state       = IDLE;
+static int      level       = 0;                   /* 0/1/2 对应 1200/800/500ms */
+static int      score       = 0;
+static int      activeMole  = -1;                  /* 当前亮着的目标，-1 表示没有 */
+static uint32_t gameStartAt = 0;
+static uint32_t nextMoleAt  = 0;
+static uint32_t overAt      = 0;
+
+/* ======================= 键盘状态（16 键各自消抖） ======================= */
+static bool     kRaw[16]    = { false };           /* 本帧电平：true=按下 */
+static bool     kStable[16] = { false };           /* 消抖后的状态 */
+static uint32_t kAt[16]     = { 0 };               /* 电平变化时刻 */
+
+/* ======================= 数码管 ======================= */
+static void segWrite(uint8_t m)
+{
+    seg_a  = (m >> 0) & 1;
+    seg_b  = (m >> 1) & 1;
+    seg_c  = (m >> 2) & 1;
+    seg_d  = (m >> 3) & 1;
+    seg_e  = (m >> 4) & 1;
+    seg_f  = (m >> 5) & 1;
+    seg_g  = (m >> 6) & 1;
+    seg_dp = (m >> 7) & 1;
+}
+
+/* 动态扫描：每 2ms 只点亮一位，三位轮一遍 6ms → 刷新率约 166Hz，不闪 */
+static void displayTask()
+{
+    dig[0] = DIG_OFF; dig[1] = DIG_OFF; dig[2] = DIG_OFF;   /* 先全灭，消除重影 */
+    if (!blinkOn) {                                         /* 闪烁的“灭”相位 */
+        segWrite(0x00);
+        return;
+    }
+    segWrite(dispBuf[digIdx]);                              /* 再送当前位的段码 */
+    dig[digIdx] = DIG_ON;                                   /* 最后只开这一位 */
+    digIdx = (digIdx + 1) % 3;
+}
+
+/* ======================= 蜂鸣器 ======================= */
+static void noteApply()
+{
+    const Note &n = melody[melodyIdx];
+    if (n.freq == 0 || n.dur == 0) {
+        buzzer.write(BUZZER_OFF);            /* 休止符：恒定高电平 = 三极管截止 */
+    } else {
+        buzzer.period(1.0f / (float)n.freq); /* 周期决定音高 */
+        buzzer.write(0.5f);                  /* 50% 占空比，反相也不影响听感 */
+    }
+}
+
+static void playMelody(const Note *m, int len)
+{
+    melody = m; melodyLen = len; melodyIdx = 0;
+    melodyOn = true; noteAt = tick.read_ms();
+    noteApply();
+}
+
+static void toneTask(uint32_t now)
+{
+    if (!melodyOn) return;
+    if (now - noteAt < melody[melodyIdx].dur) return;
+    noteAt = now;
+    if (++melodyIdx >= melodyLen) {          /* 一轮音效播完 */
+        melodyOn = false;
+        buzzer.write(BUZZER_OFF);
+    } else {
+        noteApply();
+    }
+}
+
+/* ======================= 显示内容 ======================= */
+static void showScore()
+{
+    int s = score;
+    if (s > 999) s = 999;
+    dispBuf[0] = SEG_DIGIT[s / 100];
+    dispBuf[1] = SEG_DIGIT[(s / 10) % 10];
+    dispBuf[2] = SEG_DIGIT[s % 10];
+}
+
+static void showTime(int sec)
+{
+    if (sec > 99) sec = 99;
+    dispBuf[0] = SEG_MINUS;                   /* “-” 打头，一眼区分是时间不是分数 */
+    dispBuf[1] = SEG_DIGIT[sec / 10];
+    dispBuf[2] = SEG_DIGIT[sec % 10] | SEG_DP;/* 同时点亮小数点，双重标识 */
+}
+
+/* 一屏只有 3 位，得分和时间靠“分时复用”同屏：
+ *   前 50 s：每秒 0~700ms 显示得分，700~1000ms 插播剩余秒数
+ *   最后 10 s：只显示剩余秒数，并且整屏每秒闪动一次（亮 500ms / 灭 500ms） */
+static void updateDisplay(uint32_t now)
+{
+    blinkOn = true;
+
+    if (state == IDLE) {                     /* 待机：显示 L + 难度等级 */
+        dispBuf[0] = SEG_L;
+        dispBuf[1] = 0x00;
+        dispBuf[2] = SEG_DIGIT[level + 1];
+        return;
+    }
+    if (state == OVER) {                     /* 结束：定格显示总分 */
+        showScore();
+        return;
+    }
+
+    uint32_t used   = now - gameStartAt;
+    uint32_t remain = (used >= GAME_TIME_MS) ? 0 : (GAME_TIME_MS - used);
+    int sec = (int)((remain + 999) / 1000);  /* 向上取整，60 → 最后 1 s */
+
+    if (remain > 10000) {
+        if ((used % 1000) < 700) showScore();
+        else                     showTime(sec);
+    } else {
+        showTime(sec);
+        blinkOn = ((used % 1000) < 500);
+    }
+}
+
+/* ======================= 游戏流程 ======================= */
+static void toIdle()
+{
+    for (int i = 0; i < NUM_MOLE; i++) mole[i] = 0;
+    activeMole = -1;
+    state = IDLE;
+}
+
+static void startGame(uint32_t now)
+{
+    score = 0;
+    for (int i = 0; i < NUM_MOLE; i++) mole[i] = 0;
+    activeMole  = -1;
+    gameStartAt = now;
+    nextMoleAt  = now + 300;                 /* 开局 0.3s 后出第一只 */
+    state = PLAY;
+    playMelody(MEL_START, 3);
+}
+
+static void spawnMole(uint32_t now)
+{
+    if (activeMole >= 0) mole[activeMole] = 0;
+    int n;
+    do { n = rand() % NUM_MOLE; } while (NUM_MOLE > 1 && n == activeMole);  /* 不连续出同一只 */
+    activeMole = n;
+    mole[n] = 1;
+    nextMoleAt = now + LEVEL_MS[level];
+}
+
+static void endGame(uint32_t now)
+{
+    if (activeMole >= 0) { mole[activeMole] = 0; activeMole = -1; }
+    state  = OVER;
+    overAt = now;
+    playMelody(MEL_END, 5);                  /* 结束提示音：三声下行 */
+}
+
+/* k = 键盘位置编号 0~15 */
+static void onKey(int k)
+{
+    uint32_t now = tick.read_ms();
+    int f = KEY_FUNC[k];
+
+    if (f == KF_LEVEL) {                     /* 难度键：只在待机时生效 */
+        if (state == IDLE) {
+            level = (level + 1) % 3;
+            playMelody(&N_TICK, 1);
+        }
+        return;
+    }
+    if (f == KF_START) {                     /* 开始 / 重开 */
+        if (state == IDLE) startGame(now);
+        else if (state == OVER && now - overAt > 800) startGame(now);
+        return;
+    }
+    if (f < 0 || f >= NUM_MOLE) return;      /* 没定义的地鼠位 */
+
+    if (state == IDLE) { startGame(now); return; }   /* 待机时按地鼠键也能直接开局 */
+
+    if (state == OVER) {                     /* 结束后按地鼠键 → 回待机 */
+        if (now - overAt > 800) toIdle();
+        return;
+    }
+
+    if (f == activeMole) {                   /* 击中 */
+        score += HIT_SCORE;
+        if (score > 999) score = 999;
+        mole[f] = 0;
+        activeMole = -1;
+        nextMoleAt = now + LEVEL_MS[level];
+        playMelody(&N_HIT, 1);
+    } else {                                 /* 误按 */
+        score += MISS_SCORE;
+        if (score < 0) score = 0;
+        playMelody(&N_MISS, 1);
+    }
+}
+
+static void gameTask(uint32_t now)
+{
+    if (state == PLAY) {
+        if (now - gameStartAt >= GAME_TIME_MS) { endGame(now); return; }
+        if (now >= nextMoleAt) spawnMole(now);
+    } else if (state == OVER) {
+        if (now - overAt > 5000) toIdle();   /* 5 s 没人理，自动回待机 */
+    }
+}
+
+/* ======================= 4×4 矩阵键盘扫描 =======================
+ * 你的接法：列是输出、行是输入。
+ * 扫描时当前列输出低电平，其余三列置高阻（input），再读 4 行。
+ * 高阻这一步不能省——否则按住两个不同列的键，会把两个列引脚短接。
+ * ============================================================ */
+static void scanKeypad(uint32_t now)
+{
+    bool raw[16];
+
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < 4; i++) kcol_io[i].input();   /* 列全部高阻 */
+        kcol_io[c].output();
+        kcol_io[c] = 0;                                   /* 只把这一列拉低 */
+        wait_us(20);                                      /* 等行线上拉稳定 */
+        for (int r = 0; r < 4; r++)
+            raw[r * 4 + c] = (krow[r].read() == 0);       /* 行被拉低 = 这个键按下 */
+    }
+    for (int i = 0; i < 4; i++) kcol_io[i].input();       /* 收尾全部高阻 */
+
+    for (int k = 0; k < 16; k++) {
+        if (raw[k] != kRaw[k]) {                          /* 电平刚变化：重新计时 */
+            kRaw[k] = raw[k];
+            kAt[k]  = now;
+        } else if (now - kAt[k] >= DEBOUNCE_MS && raw[k] != kStable[k]) {
+            kStable[k] = raw[k];                          /* 稳定 15ms 才认账 */
+            if (raw[k]) onKey(k);                         /* 只在“按下”那一刻触发一次 */
+        }
+    }
+}
+
+/* ======================= 主程序 ======================= */
+int main()
+{
+    for (int i = 0; i < NUM_MOLE; i++) mole[i] = 0;
+
+    for (int i = 0; i < 4; i++) {
+        kcol_io[i].input();                 /* 列默认高阻 */
+        krow[i].mode(PullUp);               /* 行内部上拉，按键另一端接列线 */
+    }
+
+    buzzer.period(1.0f / 1000.0f);
+    buzzer.write(BUZZER_OFF);               /* 上电静音（恒高） */
+
+    dig[0] = DIG_OFF; dig[1] = DIG_OFF; dig[2] = DIG_OFF;
+    segWrite(0x00);
+
+    tick.start();
+    srand((unsigned)tick.read_us());         /* 用上电时刻做随机种子 */
+
+    while (true) {
+        uint32_t now = tick.read_ms();
+        displayTask();        /* 数码管动态扫描，必须每 2ms 跑一次 */
+        scanKeypad(now);      /* 4×4 键盘扫描 + 消抖 + 边沿触发 */
+        gameTask(now);        /* 计时 / 出地鼠 / 判结束 */
+        updateDisplay(now);   /* 算这一拍该显示什么 */
+        toneTask(now);        /* 推进蜂鸣器音效 */
+        ThisThread::sleep_for(TICK_MS * 1ms);
+    }
+}
